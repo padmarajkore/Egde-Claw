@@ -40,9 +40,9 @@ EdgeClaw (`edgeClaw`) is a **single-APK** local-first AI assistant and autonomou
 
 ### 🎬 Demo Video
 
-<video src="https://github.com/padmarajkore/Egde-Claw/raw/main/site/assets/demo.mp4" controls width="100%"></video>
+[![EdgeClaw Demo Preview](site/assets/demo-preview.gif)](https://github.com/padmarajkore/Egde-Claw/blob/main/site/assets/demo.mp4)
 
-> Or watch on [LinkedIn](https://www.linkedin.com/feed/update/urn:li:ugcPost:7465112669340196865/).
+> Click the preview above to watch the full 720p demo ([`demo.mp4`](site/assets/demo.mp4)), or view it on [LinkedIn](https://www.linkedin.com/feed/update/urn:li:ugcPost:7465112669340196865/).
 
 ### 🤖 Phone Control & Vision Agent
 - **Accessibility Service (`AndroidClawAccessibilityService`):** Captures screenshots (Android 11+), inspects the active window node tree, and dispatches gestures (`click`, `double_tap`, `long_press`, `drag`, `swipe`, `scroll`) and text/key events.
