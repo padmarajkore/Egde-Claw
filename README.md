@@ -38,11 +38,11 @@ EdgeClaw (`edgeClaw`) is a **single-APK** local-first AI assistant and autonomou
 
 ## ✨ Features
 
-### 📸 App Preview
+### 🎬 Demo Video
 
-| Chat | Tasks | Skills | Health |
-|:----:|:-----:|:------:|:------:|
-| <img src="site/assets/screenshots/chat.png" alt="Chat screen" width="190" /> | <img src="site/assets/screenshots/tasks.png" alt="Tasks screen" width="190" /> | <img src="site/assets/screenshots/skills.png" alt="Skills screen" width="190" /> | <img src="site/assets/screenshots/health.png" alt="Health screen" width="190" /> |
+[![Watch EdgeClaw Demo on LinkedIn](https://img.shields.io/badge/▶_Watch_Demo_Video-LinkedIn-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/feed/update/urn:li:ugcPost:7465112669340196865/)
+
+> Watch the EdgeClaw phone-control demo post on [LinkedIn](https://www.linkedin.com/feed/update/urn:li:ugcPost:7465112669340196865/).
 
 ### 🤖 Phone Control & Vision Agent
 - **Accessibility Service (`AndroidClawAccessibilityService`):** Captures screenshots (Android 11+), inspects the active window node tree, and dispatches gestures (`click`, `double_tap`, `long_press`, `drag`, `swipe`, `scroll`) and text/key events.
