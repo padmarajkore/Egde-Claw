@@ -1,0 +1,879 @@
+package ai.androidclaw.feature.settings
+
+import ai.androidclaw.app.SettingsDependencies
+import ai.androidclaw.app.viewModelFactory
+import ai.androidclaw.data.ProviderAuthMode
+import ai.androidclaw.data.ProviderEndpointSettings
+import ai.androidclaw.data.ProviderOAuthCredential
+import ai.androidclaw.data.ProviderSecretStore
+import ai.androidclaw.data.ProviderType
+import ai.androidclaw.data.SettingsDataStore
+import ai.androidclaw.data.ThemePreference
+import ai.androidclaw.runtime.providers.ModelMessage
+import ai.androidclaw.runtime.providers.ModelMessageRole
+import ai.androidclaw.runtime.providers.ModelProviderException
+import ai.androidclaw.runtime.providers.ModelProviderFailureKind
+import ai.androidclaw.runtime.providers.ModelRequest
+import ai.androidclaw.runtime.providers.ModelRunMode
+import ai.androidclaw.runtime.providers.NetworkStatusProvider
+import ai.androidclaw.runtime.providers.NetworkStatusSnapshot
+import ai.androidclaw.runtime.providers.OpenAiCodexDeviceCodePrompt
+import ai.androidclaw.runtime.providers.OpenAiCodexOAuthClient
+import ai.androidclaw.runtime.providers.ProviderRegistry
+import ai.androidclaw.runtime.providers.offlineFailure
+import android.net.Uri
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import okhttp3.MediaType.Companion.toMediaType
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.time.Instant
+
+data class SettingsUiState(
+    val activeProviderId: String = "",
+    val availableProviders: List<ProviderType> = emptyList(),
+    val providerType: ProviderType = ProviderType.Fake,
+    val baseUrl: String = "",
+    val modelId: String = "",
+    val timeoutSeconds: String = "",
+    val networkSummary: String = "",
+    val connectionHint: String? = null,
+    val authMode: ProviderAuthMode = ProviderAuthMode.None,
+    val apiKeyDraft: String = "",
+    val hasStoredApiKey: Boolean = false,
+    val hasOAuthCredential: Boolean = false,
+    val oAuthProfileLabel: String? = null,
+    val oAuthExpiresAtText: String? = null,
+    val isSigningInWithOpenAiCodex: Boolean = false,
+    val deviceCodeUserCode: String? = null,
+    val deviceCodeVerificationUrl: String? = null,
+    val configured: Boolean = false,
+    val isValidatingConnection: Boolean = false,
+    val lastValidationSucceeded: Boolean = false,
+    val statusMessage: String? = null,
+    val buildPosture: String = "",
+    val themePreference: ThemePreference = ThemePreference.System,
+    val localModelDownloaded: Boolean = false,
+    val localModelDownloading: Boolean = false,
+    val localModelDownloadProgress: Float = 0f,
+    val localModelDownloadStatusText: String? = null,
+)
+
+class SettingsViewModel(
+    private val providerRegistry: ProviderRegistry,
+    private val settingsDataStore: SettingsDataStore,
+    private val providerSecretStore: ProviderSecretStore,
+    private val openAiCodexOAuthClient: OpenAiCodexOAuthClient,
+    private val networkStatusProvider: NetworkStatusProvider,
+    private val localModelManager: ai.androidclaw.runtime.providers.LocalModelManager,
+) : ViewModel() {
+    private val mutableState =
+        MutableStateFlow(
+            SettingsUiState(
+                availableProviders = providerRegistry.descriptors().map { it.type },
+                buildPosture = "Single-app-module, manual DI, Compose navigation shell, FakeProvider, API-key providers, native Claude, and OpenAI Codex device OAuth.",
+            ),
+        )
+    val state: StateFlow<SettingsUiState> = mutableState.asStateFlow()
+    private var stateMutationVersion: Long = 0
+    private var openAiCodexSignInJob: Job? = null
+    private var downloadJob: kotlinx.coroutines.Job? = null
+
+    init {
+        refresh()
+        observeNetworkStatus()
+    }
+
+    fun selectProviderType(providerType: ProviderType) {
+        val mutationVersion = nextMutationVersion()
+        viewModelScope.launch {
+            val settings = settingsDataStore.settings.first()
+            val themePreference = settingsDataStore.themePreference.first()
+            val storedApiKey = providerSecretStore.readApiKey(providerType)
+            val oAuthCredential = providerSecretStore.readOAuthCredential(providerType)
+            val recoveredApiKey = providerSecretStore.consumeRecoveryNotice(providerType)
+            val endpointSettings = settings.endpointSettings(providerType)
+            val networkStatus = networkStatusProvider.currentStatus()
+            if (!isCurrentMutation(mutationVersion)) {
+                return@launch
+            }
+            mutableState.update {
+                it.copy(
+                    providerType = providerType,
+                    activeProviderId = providerRegistry.require(providerType).id,
+                    baseUrl = endpointSettings.baseUrl,
+                    modelId = endpointSettings.modelId,
+                    timeoutSeconds = endpointSettings.timeoutSeconds.toString(),
+                    networkSummary = networkStatus.summary,
+                    connectionHint =
+                        buildConnectionHint(
+                            providerType = providerType,
+                            networkStatus = networkStatus,
+                        ),
+                    authMode = providerType.authMode,
+                    apiKeyDraft = "",
+                    hasStoredApiKey = !storedApiKey.isNullOrBlank(),
+                    hasOAuthCredential = oAuthCredential != null,
+                    oAuthProfileLabel = oAuthCredential?.displayLabel(),
+                    oAuthExpiresAtText = oAuthCredential?.expiresAtText(),
+                    isSigningInWithOpenAiCodex = false,
+                    deviceCodeUserCode = null,
+                    deviceCodeVerificationUrl = null,
+                    configured =
+                        isConfigured(
+                            providerType = providerType,
+                            baseUrl = endpointSettings.baseUrl,
+                            modelId = endpointSettings.modelId,
+                            apiKeyDraft = "",
+                            hasStoredApiKey = !storedApiKey.isNullOrBlank(),
+                            hasOAuthCredential = oAuthCredential != null,
+                        ),
+                    isValidatingConnection = false,
+                    lastValidationSucceeded = false,
+                    statusMessage =
+                        resolveStatusMessage(
+                            explicit = null,
+                            providerType = providerType,
+                            recoveredApiKey = recoveredApiKey,
+                            networkConnected = networkStatus.isConnected,
+                        ),
+                    themePreference = themePreference,
+                )
+            }
+        }
+    }
+
+    fun selectThemePreference(themePreference: ThemePreference) {
+        val mutationVersion = nextMutationVersion()
+        viewModelScope.launch {
+            settingsDataStore.setThemePreference(themePreference)
+            if (!isCurrentMutation(mutationVersion)) {
+                return@launch
+            }
+            mutableState.update {
+                it.copy(
+                    themePreference = themePreference,
+                    statusMessage = "Theme preference saved.",
+                )
+            }
+        }
+    }
+
+    fun onBaseUrlChanged(value: String) {
+        mutateState {
+            it.copy(
+                baseUrl = value,
+                configured =
+                    isConfigured(
+                        providerType = it.providerType,
+                        baseUrl = value,
+                        modelId = it.modelId,
+                        apiKeyDraft = it.apiKeyDraft,
+                        hasStoredApiKey = it.hasStoredApiKey,
+                        hasOAuthCredential = it.hasOAuthCredential,
+                    ),
+                lastValidationSucceeded = false,
+                statusMessage = null,
+            )
+        }
+    }
+
+    fun onModelIdChanged(value: String) {
+        mutateState {
+            it.copy(
+                modelId = value,
+                configured =
+                    isConfigured(
+                        providerType = it.providerType,
+                        baseUrl = it.baseUrl,
+                        modelId = value,
+                        apiKeyDraft = it.apiKeyDraft,
+                        hasStoredApiKey = it.hasStoredApiKey,
+                        hasOAuthCredential = it.hasOAuthCredential,
+                    ),
+                lastValidationSucceeded = false,
+                statusMessage = null,
+            )
+        }
+    }
+
+    fun onTimeoutChanged(value: String) {
+        mutateState {
+            it.copy(
+                timeoutSeconds = value,
+                lastValidationSucceeded = false,
+                statusMessage = null,
+            )
+        }
+    }
+
+    fun onApiKeyChanged(value: String) {
+        mutateState {
+            it.copy(
+                apiKeyDraft = value,
+                configured =
+                    isConfigured(
+                        providerType = it.providerType,
+                        baseUrl = it.baseUrl,
+                        modelId = it.modelId,
+                        apiKeyDraft = value,
+                        hasStoredApiKey = it.hasStoredApiKey,
+                        hasOAuthCredential = it.hasOAuthCredential,
+                    ),
+                lastValidationSucceeded = false,
+                statusMessage = null,
+            )
+        }
+    }
+
+    fun clearStoredApiKey() {
+        val providerType = state.value.providerType
+        if (!providerType.requiresApiKey) {
+            return
+        }
+        val mutationVersion = nextMutationVersion()
+        viewModelScope.launch {
+            providerSecretStore.writeApiKey(providerType, null)
+            if (!isCurrentMutation(mutationVersion)) {
+                return@launch
+            }
+            mutableState.update {
+                it.copy(
+                    apiKeyDraft = "",
+                    hasStoredApiKey = false,
+                    configured =
+                        isConfigured(
+                            providerType = it.providerType,
+                            baseUrl = it.baseUrl,
+                            modelId = it.modelId,
+                            apiKeyDraft = "",
+                            hasStoredApiKey = false,
+                            hasOAuthCredential = it.hasOAuthCredential,
+                        ),
+                    lastValidationSucceeded = false,
+                    statusMessage = "Stored API key cleared.",
+                )
+            }
+        }
+    }
+
+    fun startOpenAiCodexDeviceCodeSignIn() {
+        val snapshot = state.value
+        if (snapshot.providerType != ProviderType.OpenAiCodex) {
+            return
+        }
+        val timeoutSeconds = snapshot.timeoutSeconds.toIntOrNull()
+        if (timeoutSeconds == null || timeoutSeconds <= 0) {
+            mutateState { it.copy(statusMessage = "Timeout must be a positive integer.") }
+            return
+        }
+        val networkStatus = networkStatusProvider.currentStatus()
+        if (!networkStatus.isConnected && !usesLoopbackEndpoint(snapshot.baseUrl)) {
+            mutateState {
+                it.copy(
+                    statusMessage = "No active network connection. OpenAI Codex sign-in needs internet access.",
+                )
+            }
+            return
+        }
+        openAiCodexSignInJob?.cancel()
+        val mutationVersion = nextMutationVersion()
+        openAiCodexSignInJob =
+            viewModelScope.launch {
+                mutableState.update {
+                    it.copy(
+                        isSigningInWithOpenAiCodex = true,
+                        lastValidationSucceeded = false,
+                        statusMessage = "Starting OpenAI Codex sign-in...",
+                        deviceCodeUserCode = null,
+                        deviceCodeVerificationUrl = null,
+                    )
+                }
+                try {
+                    persistSettings(snapshot, timeoutSeconds)
+                    val credential =
+                        openAiCodexOAuthClient.loginWithDeviceCode(
+                            onVerification = { prompt -> showOpenAiCodexDeviceCode(prompt) },
+                            onProgress = { message ->
+                                mutableState.update {
+                                    it.copy(statusMessage = message)
+                                }
+                            },
+                        )
+                    providerSecretStore.writeOAuthCredential(ProviderType.OpenAiCodex, credential)
+                    if (!isCurrentMutation(mutationVersion)) {
+                        return@launch
+                    }
+                    refresh(statusMessage = "OpenAI Codex sign-in complete.")
+                } catch (error: ModelProviderException) {
+                    if (!isCurrentMutation(mutationVersion)) {
+                        return@launch
+                    }
+                    mutableState.update {
+                        it.copy(
+                            isSigningInWithOpenAiCodex = false,
+                            statusMessage = openAiCodexSignInFailureMessage(error),
+                        )
+                    }
+                } catch (error: Exception) {
+                    if (!isCurrentMutation(mutationVersion)) {
+                        return@launch
+                    }
+                    mutableState.update {
+                        it.copy(
+                            isSigningInWithOpenAiCodex = false,
+                            statusMessage = error.message ?: "OpenAI Codex sign-in failed.",
+                        )
+                    }
+                }
+            }
+    }
+
+    fun cancelOpenAiCodexDeviceCodeSignIn() {
+        openAiCodexSignInJob?.cancel()
+        openAiCodexSignInJob = null
+        mutateState {
+            it.copy(
+                isSigningInWithOpenAiCodex = false,
+                deviceCodeUserCode = null,
+                deviceCodeVerificationUrl = null,
+                statusMessage = "OpenAI Codex sign-in cancelled.",
+            )
+        }
+    }
+
+    fun clearOpenAiCodexSignIn() {
+        val mutationVersion = nextMutationVersion()
+        viewModelScope.launch {
+            providerSecretStore.writeOAuthCredential(ProviderType.OpenAiCodex, null)
+            if (!isCurrentMutation(mutationVersion)) {
+                return@launch
+            }
+            mutableState.update {
+                it.copy(
+                    hasOAuthCredential = false,
+                    oAuthProfileLabel = null,
+                    oAuthExpiresAtText = null,
+                    configured =
+                        isConfigured(
+                            providerType = it.providerType,
+                            baseUrl = it.baseUrl,
+                            modelId = it.modelId,
+                            apiKeyDraft = it.apiKeyDraft,
+                            hasStoredApiKey = it.hasStoredApiKey,
+                            hasOAuthCredential = false,
+                        ),
+                    lastValidationSucceeded = false,
+                    statusMessage = "OpenAI Codex sign-in cleared.",
+                )
+            }
+        }
+    }
+
+    fun save() {
+        val snapshot = state.value
+        val timeoutSeconds = snapshot.timeoutSeconds.toIntOrNull()
+        if (snapshot.providerType.requiresRemoteSettings && (timeoutSeconds == null || timeoutSeconds <= 0)) {
+            mutateState { it.copy(statusMessage = "Timeout must be a positive integer.") }
+            return
+        }
+        val normalizedTimeoutSeconds =
+            timeoutSeconds?.takeIf { it > 0 }
+                ?: snapshot.providerType.defaultTimeoutSeconds
+        val mutationVersion = nextMutationVersion()
+
+        viewModelScope.launch {
+            persistSettings(snapshot, normalizedTimeoutSeconds)
+            if (!isCurrentMutation(mutationVersion)) {
+                return@launch
+            }
+            refresh(statusMessage = "Provider settings saved.")
+        }
+    }
+
+    fun validateConnection() {
+        val snapshot = state.value
+        val timeoutSeconds = snapshot.timeoutSeconds.toIntOrNull()
+        if (snapshot.providerType.requiresRemoteSettings && (timeoutSeconds == null || timeoutSeconds <= 0)) {
+            mutateState {
+                it.copy(
+                    isValidatingConnection = false,
+                    lastValidationSucceeded = false,
+                    statusMessage = "Timeout must be a positive integer.",
+                )
+            }
+            return
+        }
+        if (snapshot.providerType == ProviderType.Fake) {
+            mutateState {
+                it.copy(
+                    isValidatingConnection = false,
+                    lastValidationSucceeded = true,
+                    statusMessage = "FakeProvider is ready. It works offline.",
+                )
+            }
+            return
+        }
+        val networkStatus = networkStatusProvider.currentStatus()
+        val normalizedTimeoutSeconds =
+            timeoutSeconds?.takeIf { it > 0 }
+                ?: snapshot.providerType.defaultTimeoutSeconds
+        val mutationVersion = nextMutationVersion()
+
+        viewModelScope.launch {
+            mutableState.update {
+                it.copy(
+                    isValidatingConnection = true,
+                    lastValidationSucceeded = false,
+                    statusMessage = "Testing connection…",
+                )
+            }
+            try {
+                persistSettings(snapshot, normalizedTimeoutSeconds)
+                if (
+                    snapshot.providerType.requiresRemoteSettings &&
+                    !networkStatus.isConnected &&
+                    !usesLoopbackEndpoint(snapshot.baseUrl)
+                ) {
+                    throw offlineFailure()
+                }
+                providerRegistry.require(snapshot.providerType).generate(
+                    ModelRequest(
+                        sessionId = "provider-validation",
+                        requestId = "provider-validation",
+                        messageHistory =
+                            listOf(
+                                ModelMessage(
+                                    role = ModelMessageRole.User,
+                                    content = "Reply with OK.",
+                                ),
+                            ),
+                        systemPrompt = "You are validating AndroidClaw connectivity. Reply briefly with OK.",
+                        enabledSkills = emptyList(),
+                        toolDescriptors = emptyList(),
+                        runMode = ModelRunMode.Interactive,
+                    ),
+                )
+                if (!isCurrentMutation(mutationVersion)) {
+                    return@launch
+                }
+                mutableState.update {
+                    it.copy(
+                        isValidatingConnection = false,
+                        lastValidationSucceeded = true,
+                        configured = true,
+                        statusMessage = "Connection test succeeded.",
+                    )
+                }
+            } catch (error: ModelProviderException) {
+                if (!isCurrentMutation(mutationVersion)) {
+                    return@launch
+                }
+                mutableState.update {
+                    it.copy(
+                        isValidatingConnection = false,
+                        lastValidationSucceeded = false,
+                        statusMessage = validationFailureMessage(error),
+                    )
+                }
+            } catch (error: Exception) {
+                if (!isCurrentMutation(mutationVersion)) {
+                    return@launch
+                }
+                Log.e("NIM_VALIDATE", "Unexpected error during connection validation", error)
+                mutableState.update {
+                    it.copy(
+                        isValidatingConnection = false,
+                        lastValidationSucceeded = false,
+                        statusMessage = "${error.javaClass.simpleName}: ${error.message ?: "Connection test failed."}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun testRawConnection() {
+        val snapshot = state.value
+        val mutationVersion = nextMutationVersion()
+        
+        viewModelScope.launch(Dispatchers.IO) {
+            mutableState.update {
+                it.copy(
+                    isValidatingConnection = true,
+                    lastValidationSucceeded = false,
+                    statusMessage = "Testing raw HTTP...",
+                )
+            }
+            
+            try {
+                val url = snapshot.baseUrl.trimEnd('/').removeSuffix("/v1").let { "$it/v1/chat/completions" }
+                val client = okhttp3.OkHttpClient.Builder().connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS).build()
+                val body = okhttp3.RequestBody.create(
+                    "application/json".toMediaType(),
+                    """{"model":"${snapshot.modelId}","messages":[{"role":"user","content":"Reply OK."}]}"""
+                )
+                val request = okhttp3.Request.Builder().url(url).post(body).build()
+                val response = client.newCall(request).execute()
+                
+                if (!isCurrentMutation(mutationVersion)) return@launch
+                
+                if (response.isSuccessful) {
+                    mutableState.update {
+                        it.copy(
+                            isValidatingConnection = false,
+                            lastValidationSucceeded = true,
+                            statusMessage = "Raw HTTP Success! Status ${response.code}",
+                        )
+                    }
+                } else {
+                    mutableState.update {
+                        it.copy(
+                            isValidatingConnection = false,
+                            lastValidationSucceeded = false,
+                            statusMessage = "Raw HTTP Failed: HTTP ${response.code} ${response.message}",
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                if (!isCurrentMutation(mutationVersion)) return@launch
+                mutableState.update {
+                    it.copy(
+                        isValidatingConnection = false,
+                        lastValidationSucceeded = false,
+                        statusMessage = "Raw HTTP Error: ${e.javaClass.simpleName} - ${e.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun usesLoopbackEndpoint(baseUrl: String): Boolean {
+        val host =
+            runCatching { Uri.parse(baseUrl.trim()).host }
+                .getOrNull()
+                ?.lowercase()
+                ?: return false
+
+        // Loopback
+        if (host == "localhost" || host == "127.0.0.1" || host == "::1") return true
+
+        // Private / LAN addresses — LM Studio runs locally so never needs internet
+        val parts = host.split(".").mapNotNull { it.toIntOrNull() }
+        if (parts.size == 4) {
+            val (a, b) = parts
+            if (a == 10) return true                        // 10.0.0.0/8
+            if (a == 192 && b == 168) return true           // 192.168.0.0/16
+            if (a == 172 && b in 16..31) return true        // 172.16.0.0/12
+        }
+        return false
+    }
+
+    private fun refresh(statusMessage: String? = null) {
+        viewModelScope.launch {
+            val refreshVersion = stateMutationVersion
+            val settings = settingsDataStore.settings.first()
+            val themePreference = settingsDataStore.themePreference.first()
+            val providerType = settings.providerType
+            val endpointSettings = settings.endpointSettings(providerType)
+            val storedApiKey = providerSecretStore.readApiKey(providerType)
+            val oAuthCredential = providerSecretStore.readOAuthCredential(providerType)
+            val recoveredApiKey = providerSecretStore.consumeRecoveryNotice(providerType)
+            val networkStatus = networkStatusProvider.currentStatus()
+            val isModelDownloaded = localModelManager.isDownloaded()
+            val isModelDownloading = localModelManager.isDownloading()
+            if (!isCurrentMutation(refreshVersion)) {
+                return@launch
+            }
+            mutableState.value =
+                SettingsUiState(
+                    activeProviderId = providerRegistry.require(providerType).id,
+                    availableProviders = providerRegistry.descriptors().map { it.type },
+                    providerType = providerType,
+                    baseUrl = endpointSettings.baseUrl,
+                    modelId = endpointSettings.modelId,
+                    timeoutSeconds = endpointSettings.timeoutSeconds.toString(),
+                    networkSummary = networkStatus.summary,
+                    connectionHint =
+                        buildConnectionHint(
+                            providerType = providerType,
+                            networkStatus = networkStatus,
+                        ),
+                    authMode = providerType.authMode,
+                    apiKeyDraft = "",
+                    hasStoredApiKey = !storedApiKey.isNullOrBlank(),
+                    hasOAuthCredential = oAuthCredential != null,
+                    oAuthProfileLabel = oAuthCredential?.displayLabel(),
+                    oAuthExpiresAtText = oAuthCredential?.expiresAtText(),
+                    isSigningInWithOpenAiCodex = false,
+                    deviceCodeUserCode = null,
+                    deviceCodeVerificationUrl = null,
+                    configured =
+                        isConfigured(
+                            providerType = providerType,
+                            baseUrl = endpointSettings.baseUrl,
+                            modelId = endpointSettings.modelId,
+                            apiKeyDraft = "",
+                            hasStoredApiKey = !storedApiKey.isNullOrBlank(),
+                            hasOAuthCredential = oAuthCredential != null,
+                        ),
+                    isValidatingConnection = false,
+                    lastValidationSucceeded = false,
+                    statusMessage =
+                        resolveStatusMessage(
+                            explicit = statusMessage,
+                            providerType = providerType,
+                            recoveredApiKey = recoveredApiKey,
+                            networkConnected = networkStatus.isConnected,
+                        ),
+                    buildPosture = "Single-app-module, manual DI, Compose navigation shell, FakeProvider, API-key providers, native Claude, and OpenAI Codex device OAuth.",
+                    themePreference = themePreference,
+                    localModelDownloaded = isModelDownloaded,
+                    localModelDownloading = isModelDownloading,
+                    localModelDownloadProgress = if (isModelDownloaded) 1.0f else 0f,
+                    localModelDownloadStatusText = when {
+                        isModelDownloaded -> "Downloaded"
+                        isModelDownloading -> "Downloading..."
+                        else -> "Not downloaded"
+                    },
+                )
+        }
+    }
+
+    private fun observeNetworkStatus() {
+        viewModelScope.launch {
+            networkStatusProvider.observeStatus().collect { networkStatus ->
+                mutableState.update { state ->
+                    state.copy(
+                        networkSummary = networkStatus.summary,
+                        connectionHint =
+                            buildConnectionHint(
+                                providerType = state.providerType,
+                                networkStatus = networkStatus,
+                            ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun mutateState(transform: (SettingsUiState) -> SettingsUiState) {
+        nextMutationVersion()
+        mutableState.update(transform)
+    }
+
+    private fun nextMutationVersion(): Long {
+        stateMutationVersion += 1
+        return stateMutationVersion
+    }
+
+    private fun isCurrentMutation(version: Long): Boolean = version == stateMutationVersion
+
+    private fun isConfigured(
+        providerType: ProviderType,
+        baseUrl: String,
+        modelId: String,
+        apiKeyDraft: String,
+        hasStoredApiKey: Boolean,
+        hasOAuthCredential: Boolean,
+    ): Boolean =
+        when (providerType.authMode) {
+            ProviderAuthMode.None -> true
+            ProviderAuthMode.ApiKey ->
+                baseUrl.isNotBlank() &&
+                    modelId.isNotBlank() &&
+                    (apiKeyDraft.isNotBlank() || hasStoredApiKey)
+            ProviderAuthMode.OpenAiCodexDeviceCode ->
+                baseUrl.isNotBlank() &&
+                    modelId.isNotBlank() &&
+                    hasOAuthCredential
+        }
+
+    private suspend fun persistSettings(
+        snapshot: SettingsUiState,
+        normalizedTimeoutSeconds: Int,
+    ) {
+        val currentSettings = settingsDataStore.settings.first()
+        val updatedSettings =
+            if (snapshot.providerType.requiresRemoteSettings) {
+                currentSettings
+                    .withEndpointSettings(
+                        snapshot.providerType,
+                        ProviderEndpointSettings(
+                            baseUrl = snapshot.baseUrl,
+                            modelId = snapshot.modelId,
+                            timeoutSeconds = normalizedTimeoutSeconds,
+                        ),
+                    ).copy(providerType = snapshot.providerType)
+            } else {
+                currentSettings.copy(providerType = snapshot.providerType)
+            }
+        settingsDataStore.saveProviderSettings(updatedSettings)
+        if (snapshot.providerType.requiresApiKey && snapshot.apiKeyDraft.isNotBlank()) {
+            providerSecretStore.writeApiKey(
+                providerType = snapshot.providerType,
+                apiKey = snapshot.apiKeyDraft,
+            )
+        }
+    }
+
+    private fun resolveStatusMessage(
+        explicit: String?,
+        providerType: ProviderType,
+        recoveredApiKey: Boolean,
+        networkConnected: Boolean,
+    ): String? =
+        when {
+            !explicit.isNullOrBlank() -> explicit
+            providerType.requiresApiKey && recoveredApiKey -> "Stored API key could not be restored on this device. Please enter it again."
+            providerType.requiresRemoteSettings && !networkConnected ->
+                "No active network connection. Remote providers may fail until connectivity returns."
+            else -> null
+        }
+
+    private fun validationFailureMessage(error: ModelProviderException): String =
+        when (error.kind) {
+            ModelProviderFailureKind.Configuration -> error.userMessage
+            ModelProviderFailureKind.InvalidEndpoint -> "Provider base URL is invalid. Check the endpoint format."
+            ModelProviderFailureKind.Offline -> error.userMessage
+            ModelProviderFailureKind.Authentication -> error.userMessage.ifBlank { "Authentication failed. Check credentials." }
+            ModelProviderFailureKind.Network ->
+                error.userMessage
+            ModelProviderFailureKind.Timeout ->
+                "Connection test timed out. Check the endpoint and timeout."
+            ModelProviderFailureKind.Server ->
+                error.userMessage.ifBlank { "Provider rejected the request." }
+            ModelProviderFailureKind.StreamInterrupted ->
+                "Provider streaming was interrupted before completion. Retry when the connection is stable."
+            ModelProviderFailureKind.Response ->
+                error.userMessage.ifBlank { "Provider returned an unexpected response." }
+        }
+
+    private fun openAiCodexSignInFailureMessage(error: ModelProviderException): String =
+        when (error.kind) {
+            ModelProviderFailureKind.Timeout ->
+                error.userMessage.ifBlank { "OpenAI Codex sign-in timed out." }
+            else -> validationFailureMessage(error)
+        }
+
+    private fun buildConnectionHint(
+        providerType: ProviderType,
+        networkStatus: NetworkStatusSnapshot,
+    ): String? =
+        when (providerType) {
+            ProviderType.Fake -> "FakeProvider is active. It works fully offline."
+            ProviderType.LocalModel -> "Local Model is active. It runs fully on-device offline."
+            else -> when {
+                !networkStatus.isConnected ->
+                    "Remote provider calls will fail until network connectivity returns."
+                !networkStatus.isValidated ->
+                    "Network is connected, but Android has not validated internet access yet."
+                networkStatus.isMetered ->
+                    "Remote provider calls are using a metered network."
+                else -> "Use Test connection to verify credentials, endpoint, and model."
+            }
+        }
+
+    private suspend fun showOpenAiCodexDeviceCode(prompt: OpenAiCodexDeviceCodePrompt) {
+        mutableState.update {
+            it.copy(
+                deviceCodeUserCode = prompt.userCode,
+                deviceCodeVerificationUrl = prompt.verificationUrl,
+                statusMessage =
+                    "Enter code ${prompt.userCode} at ${prompt.verificationUrl}. Code expires in " +
+                        "${(prompt.expiresInMillis / 60_000).coerceAtLeast(1)} minutes.",
+            )
+        }
+    }
+
+    fun startModelDownload() {
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch {
+            try {
+                localModelManager.downloadModel().collect { progressEvent ->
+                    when (progressEvent.status) {
+                        ai.androidclaw.runtime.providers.DownloadStatus.Pending,
+                        ai.androidclaw.runtime.providers.DownloadStatus.Downloading,
+                        ai.androidclaw.runtime.providers.DownloadStatus.Paused -> {
+                            mutableState.update {
+                                it.copy(
+                                    localModelDownloading = true,
+                                    localModelDownloaded = false,
+                                    localModelDownloadProgress = progressEvent.percent / 100f,
+                                    localModelDownloadStatusText = "Downloading: ${progressEvent.percent.toInt()}%"
+                                )
+                            }
+                        }
+                        ai.androidclaw.runtime.providers.DownloadStatus.Finished -> {
+                            mutableState.update {
+                                it.copy(
+                                    localModelDownloading = false,
+                                    localModelDownloaded = true,
+                                    localModelDownloadProgress = 1.0f,
+                                    localModelDownloadStatusText = "Downloaded successfully"
+                                )
+                            }
+                        }
+                        ai.androidclaw.runtime.providers.DownloadStatus.Failed -> {
+                            mutableState.update {
+                                it.copy(
+                                    localModelDownloading = false,
+                                    localModelDownloaded = false,
+                                    localModelDownloadProgress = 0f,
+                                    localModelDownloadStatusText = "Download failed"
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                mutableState.update {
+                    it.copy(
+                        localModelDownloading = false,
+                        localModelDownloadStatusText = "Download failed: ${e.localizedMessage}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteLocalModel() {
+        downloadJob?.cancel()
+        localModelManager.deleteModel()
+        mutableState.update {
+            it.copy(
+                localModelDownloading = false,
+                localModelDownloaded = false,
+                localModelDownloadProgress = 0f,
+                localModelDownloadStatusText = "Deleted local model files"
+            )
+        }
+    }
+
+    companion object {
+        fun factory(dependencies: SettingsDependencies) =
+            viewModelFactory {
+                SettingsViewModel(
+                    providerRegistry = dependencies.providerRegistry,
+                    settingsDataStore = dependencies.settingsDataStore,
+                    providerSecretStore = dependencies.providerSecretStore,
+                    openAiCodexOAuthClient = dependencies.openAiCodexOAuthClient,
+                    networkStatusProvider = dependencies.networkStatusProvider,
+                    localModelManager = dependencies.localModelManager,
+                )
+            }
+    }
+}
+
+private fun ProviderOAuthCredential.displayLabel(): String =
+    email
+        ?: profileName
+        ?: "OpenAI Codex account"
+
+private fun ProviderOAuthCredential.expiresAtText(): String = "Expires ${Instant.ofEpochMilli(expiresAtEpochMillis)}"

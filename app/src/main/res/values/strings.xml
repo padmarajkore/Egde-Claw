@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">edgeClaw</string>
+    <string name="accessibility_service_description">Allows edgeClaw AI assistant to read your screen and control your phone on your behalf when you give it commands.</string>
+</resources>
+

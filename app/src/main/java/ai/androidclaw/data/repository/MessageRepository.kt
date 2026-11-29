@@ -1,0 +1,120 @@
+package ai.androidclaw.data.repository
+
+import ai.androidclaw.data.db.dao.MessageDao
+import ai.androidclaw.data.db.dao.MessageSearchRow
+import ai.androidclaw.data.db.entity.MessageEntity
+import ai.androidclaw.data.model.ChatMessage
+import ai.androidclaw.data.model.MessageRole
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import java.time.Instant
+import java.util.UUID
+
+class MessageRepository(
+    private val dao: MessageDao,
+) {
+    data class SearchResult(
+        val messageId: String,
+        val sessionId: String,
+        val sessionTitle: String,
+        val role: MessageRole,
+        val content: String,
+        val createdAt: Instant,
+    )
+
+    suspend fun addMessage(
+        sessionId: String,
+        role: MessageRole,
+        content: String,
+        providerMeta: String? = null,
+        toolCallId: String? = null,
+        taskRunId: String? = null,
+    ): ChatMessage {
+        val entity =
+            MessageEntity(
+                id = UUID.randomUUID().toString(),
+                sessionId = sessionId,
+                role = role.toStorage(),
+                content = content,
+                createdAt = Instant.now().toEpochMilli(),
+                providerMeta = providerMeta,
+                toolCallId = toolCallId,
+                taskRunId = taskRunId,
+            )
+        dao.insert(entity)
+        return entity.toDomain()
+    }
+
+    fun observeMessages(sessionId: String): Flow<List<ChatMessage>> =
+        dao.getBySessionId(sessionId).map { messages ->
+            messages.map(MessageEntity::toDomain)
+        }
+
+    suspend fun getMessages(sessionId: String): List<ChatMessage> = dao.getAllBySessionId(sessionId).map(MessageEntity::toDomain)
+
+    suspend fun getRecentMessages(
+        sessionId: String,
+        limit: Int,
+    ): List<ChatMessage> = dao.getRecentBySessionId(sessionId, limit).map(MessageEntity::toDomain)
+
+    suspend fun getMessagesByIds(messageIds: Collection<String>): Map<String, ChatMessage> {
+        if (messageIds.isEmpty()) {
+            return emptyMap()
+        }
+        return dao.getByIds(messageIds.distinct()).associate { entity ->
+            entity.id to entity.toDomain()
+        }
+    }
+
+    suspend fun getMessageCount(sessionId: String): Int = dao.countBySessionId(sessionId)
+
+    suspend fun searchMessages(
+        query: String,
+        limit: Int,
+    ): List<SearchResult> = dao.searchByContent(query.trim(), limit).map(MessageSearchRow::toSearchResult)
+
+    suspend fun deleteSessionMessages(sessionId: String) {
+        dao.deleteBySessionId(sessionId)
+    }
+}
+
+private fun MessageEntity.toDomain(): ChatMessage =
+    ChatMessage(
+        id = id,
+        sessionId = sessionId,
+        role = role.toMessageRole(),
+        content = content,
+        createdAt = Instant.ofEpochMilli(createdAt),
+        providerMeta = providerMeta,
+        toolCallId = toolCallId,
+        taskRunId = taskRunId,
+    )
+
+private fun MessageRole.toStorage(): String =
+    when (this) {
+        MessageRole.User -> "user"
+        MessageRole.Assistant -> "assistant"
+        MessageRole.ToolCall -> "tool_call"
+        MessageRole.ToolResult -> "tool_result"
+        MessageRole.System -> "system"
+    }
+
+private fun String.toMessageRole(): MessageRole =
+    when (this) {
+        "user" -> MessageRole.User
+        "assistant" -> MessageRole.Assistant
+        "tool_call" -> MessageRole.ToolCall
+        "tool_result" -> MessageRole.ToolResult
+        "system" -> MessageRole.System
+        else -> MessageRole.System
+    }
+
+private fun MessageSearchRow.toSearchResult(): MessageRepository.SearchResult =
+    MessageRepository.SearchResult(
+        messageId = id,
+        sessionId = sessionId,
+        sessionTitle = sessionTitle,
+        role = role.toMessageRole(),
+        content = content,
+        createdAt = Instant.ofEpochMilli(createdAt),
+    )

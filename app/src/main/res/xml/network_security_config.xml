@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    AndroidClaw is a personal phone-control tool.
+    It communicates with LM Studio (MAI-UI) running on the local network over
+    plain HTTP. Cleartext is allowed globally here because:
+      - All traffic is on the LAN (never reaches public internet over HTTP)
+      - The app is a developer/automation tool, not a consumer app
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
